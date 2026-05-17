@@ -49,3 +49,22 @@ services:
     
     # Keep app running
     restart: unless-stopped
+
+  # Scheduler service - periodic data collection & fine-tuning
+  scheduler:
+    build: .
+    container_name: smart_grid_scheduler
+
+    env_file:
+      - .env
+
+    volumes:
+      - ./src:/app/src
+      - ./data:/app/data
+
+    working_dir: /app/src
+
+    command: python -u scheduler.py
+
+    # Auto-restart on failure
+    restart: unless-stopped

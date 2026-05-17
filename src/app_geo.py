@@ -113,8 +113,10 @@ def build_prediction_features(lat: float, lon: float) -> Dict[str, float]:
 
 
 def classify_price_level(price: float) -> Tuple[str, str]:
-    """Classify price into levels"""
-    if price < 30:
+    """Classify price into levels (supports negative pricing)"""
+    if price < 0:
+        return "NEGATIVE", "Negative pricing - grid oversupply (renewables curtailment)"
+    elif price < 30:
         return "LOW", "Excellent time to use electricity"
     elif price < 50:
         return "MEDIUM", "Normal grid conditions"
@@ -184,11 +186,9 @@ def predict_geo():
             if feat not in features:
                 features[feat] = 0.0
         
-        # Predict
+        # Predict (model outputs real price via inv_symlog internally)
         price = geo_predictor.predict_single(features)
-        
-        # Clip to reasonable range
-        price = float(np.clip(price, -10, 500))
+        price = float(price)
         
         # Classify
         level, description = classify_price_level(price)
@@ -297,7 +297,7 @@ def predict_address():
                 features[feat] = 0.0
         
         price = geo_predictor.predict_single(features)
-        price = float(np.clip(price, -10, 500))
+        price = float(price)
         
         level, description = classify_price_level(price)
         node_id, node_info, node_distance = find_nearest_node(lat, lon)
@@ -568,7 +568,7 @@ def predict_forecast():
             
             # Predict
             price = geo_predictor.predict_single(features)
-            price = float(np.clip(price, 0, 500))  # Clip to reasonable range (min 0)
+            price = float(price)
             level, description = classify_price_level(price)
             
             # Add to rolling history
