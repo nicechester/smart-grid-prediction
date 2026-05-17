@@ -27,3 +27,6 @@ shapely==2.0.2
 
 # GCP
 gunicorn==21.2.0
+
+# Scheduler
+APScheduler==3.10.4

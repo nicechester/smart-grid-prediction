@@ -23,6 +23,20 @@ import tensorflow as tf
 from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import StandardScaler
 
+
+# ============================================
+# SYMLOG TRANSFORM (handles negative prices)
+# ============================================
+
+def symlog(x: np.ndarray) -> np.ndarray:
+    """Symmetrical log transform: preserves sign, compresses magnitude"""
+    return np.sign(x) * np.log1p(np.abs(x))
+
+
+def inv_symlog(x: np.ndarray) -> np.ndarray:
+    """Inverse symlog: restores original scale from compressed values"""
+    return np.sign(x) * np.expm1(np.abs(x))
+
 # Setup logging with file output
 LOG_DIR = '/app/data/training' if os.path.exists('/app') else os.path.join(os.path.dirname(os.path.dirname(__file__)), 'data', 'training')
 os.makedirs(LOG_DIR, exist_ok=True)
@@ -77,48 +91,59 @@ class GeoPricePredictor:
         self.is_fitted = False
     
     def build_model(self) -> tf.keras.Model:
-        """Build the neural network architecture"""
+        """Build the neural network architecture with negative-price support"""
         model = tf.keras.Sequential()
         
         # Input layer
         model.add(tf.keras.layers.Input(shape=(self.n_features,)))
         
-        # Hidden layers
-        for i, units in enumerate(self.config.HIDDEN_LAYERS):
+        # Hidden layers with ReLU
+        for i, units in enumerate(self.config.HIDDEN_LAYERS[:-1]):
             model.add(tf.keras.layers.Dense(units, activation='relu', name=f'dense_{i}'))
             model.add(tf.keras.layers.BatchNormalization())
             model.add(tf.keras.layers.Dropout(self.config.DROPOUT_RATE))
         
-        # Output layer
+        # Final hidden layer with Tanh (supports negative domain)
+        model.add(tf.keras.layers.Dense(
+            self.config.HIDDEN_LAYERS[-1], activation='tanh', name='dense_tanh'))
+        model.add(tf.keras.layers.BatchNormalization())
+        model.add(tf.keras.layers.Dropout(self.config.DROPOUT_RATE))
+        
+        # Output layer: Linear (no activation) - free to output negative/positive
         model.add(tf.keras.layers.Dense(1, name='output'))
         
-        # Compile
+        # Compile with HuberLoss (robust to outliers/spikes)
         model.compile(
             optimizer=tf.keras.optimizers.Adam(learning_rate=self.config.LEARNING_RATE),
-            loss='mse',
+            loss=tf.keras.losses.Huber(delta=1.0),
             metrics=['mae']
         )
         
         self.model = model
         logger.info(f"Built model with {self.n_features} input features")
-        logger.info(f"Architecture: {self.config.HIDDEN_LAYERS}")
+        logger.info(f"Architecture: {self.config.HIDDEN_LAYERS} (last layer=Tanh)")
+        logger.info(f"Loss: HuberLoss(delta=1.0), Output: Linear (neg/pos)")
         
         return model
     
     def train(self, X: np.ndarray, y: np.ndarray,
               validation_data: Tuple[np.ndarray, np.ndarray] = None,
               verbose: int = 1) -> tf.keras.callbacks.History:
-        """Train the model"""
+        """Train the model with symlog-transformed targets"""
         
         # Scale features
         X_scaled = self.scaler.fit_transform(X)
         self.is_fitted = True
         
+        # Symlog transform on target (compress negative/positive spikes)
+        y_transformed = symlog(y)
+        
         # Scale validation data if provided
         if validation_data:
             X_val, y_val = validation_data
             X_val_scaled = self.scaler.transform(X_val)
-            validation_data = (X_val_scaled, y_val)
+            y_val_transformed = symlog(y_val)
+            validation_data = (X_val_scaled, y_val_transformed)
         
         # Callbacks
         callbacks = [
@@ -137,9 +162,9 @@ class GeoPricePredictor:
             )
         ]
         
-        # Train
+        # Train on symlog-transformed targets
         history = self.model.fit(
-            X_scaled, y,
+            X_scaled, y_transformed,
             epochs=self.config.EPOCHS,
             batch_size=self.config.BATCH_SIZE,
             validation_data=validation_data,
@@ -151,12 +176,14 @@ class GeoPricePredictor:
         return history
     
     def predict(self, X: np.ndarray) -> np.ndarray:
-        """Make predictions"""
+        """Make predictions and inverse-transform from symlog space"""
         if not self.is_fitted:
             raise ValueError("Model not fitted. Call train() first.")
         
         X_scaled = self.scaler.transform(X)
-        return self.model.predict(X_scaled, verbose=0).flatten()
+        y_symlog = self.model.predict(X_scaled, verbose=0).flatten()
+        # Inverse symlog to restore real price scale (negative prices preserved)
+        return inv_symlog(y_symlog)
     
     def predict_single(self, features: Dict[str, float]) -> float:
         """Predict for a single observation from feature dict"""
@@ -169,11 +196,12 @@ class GeoPricePredictor:
         return float(self.predict(X)[0])
     
     def evaluate(self, X: np.ndarray, y: np.ndarray) -> Dict[str, float]:
-        """Evaluate model performance"""
+        """Evaluate model performance (in original price scale)"""
         X_scaled = self.scaler.transform(X)
         
-        # Get predictions
-        y_pred = self.model.predict(X_scaled, verbose=0).flatten()
+        # Get predictions in symlog space, then inverse transform
+        y_pred_symlog = self.model.predict(X_scaled, verbose=0).flatten()
+        y_pred = inv_symlog(y_pred_symlog)
         
         # Calculate metrics
         mse = np.mean((y - y_pred) ** 2)
@@ -276,8 +304,9 @@ def train_geo_model(training_df: pd.DataFrame,
     y = training_df['price'].values
     
     logger.info(f"Data shape: X={X.shape}, y={y.shape}")
-    logger.info(f"Price range: ${y.min():.2f} - ${y.max():.2f}")
+    logger.info(f"Price range: ${y.min():.2f} - ${y.max():.2f} (includes negatives)")
     logger.info(f"Price mean: ${y.mean():.2f}")
+    logger.info(f"Symlog target range: {symlog(y).min():.3f} - {symlog(y).max():.3f}")
     
     # Handle NaN/inf
     X = np.nan_to_num(X, nan=0.0, posinf=0.0, neginf=0.0)
