@@ -24,9 +24,9 @@ DOWNLOAD_JOB="${SERVICE_NAME}-daily-download"
 FINETUNE_JOB="${SERVICE_NAME}-weekly-finetune"
 IMAGE_NAME="gcr.io/${PROJECT_ID}/${SERVICE_NAME}"
 
-# Service account for Cloud Scheduler
-SA_NAME="${SERVICE_NAME}-scheduler-sa"
-SA_EMAIL="${SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com"
+# Use default Compute Engine service account
+PROJECT_NUMBER=$(gcloud projects describe ${PROJECT_ID} --format='value(projectNumber)' 2>/dev/null)
+SA_EMAIL="${PROJECT_NUMBER}-compute@developer.gserviceaccount.com"
 
 echo ""
 echo "Configuration:"
@@ -53,23 +53,7 @@ gcloud services enable cloudscheduler.googleapis.com --quiet 2>/dev/null || true
 echo "✓ APIs enabled"
 echo ""
 
-# Create service account (if not exists)
-echo "Setting up service account..."
-if ! gcloud iam service-accounts describe ${SA_EMAIL} &>/dev/null 2>&1; then
-    gcloud iam service-accounts create ${SA_NAME} \
-        --display-name="Smart Grid Scheduler SA"
-    echo "✓ Service account created"
-else
-    echo "✓ Service account already exists"
-fi
-
-# Grant permissions to invoke Cloud Run Jobs
-gcloud projects add-iam-policy-binding ${PROJECT_ID} \
-    --member="serviceAccount:${SA_EMAIL}" \
-    --role="roles/run.invoker" \
-    --quiet 2>/dev/null || true
-
-echo "✓ Permissions configured"
+echo "Using default Compute SA: ${SA_EMAIL}"
 echo ""
 
 # Ensure image exists (reuse app image)
@@ -92,46 +76,50 @@ echo ""
 echo "Creating Cloud Run Jobs..."
 
 # Daily download job
-gcloud run jobs create ${DOWNLOAD_JOB} \
-    --image ${IMAGE_NAME} \
-    --region ${REGION} \
-    --memory 2Gi \
-    --cpu 1 \
-    --task-timeout 30m \
-    --max-retries 1 \
-    --command "python" \
-    --args "-u,src/finetune_geo.py,--data,/app/data/downloads/incremental/finetune_training.pkl,--epochs,0" \
-    --set-env-vars="JOB_TYPE=download" \
-    --quiet 2>/dev/null || \
-gcloud run jobs update ${DOWNLOAD_JOB} \
-    --image ${IMAGE_NAME} \
-    --region ${REGION} \
-    --memory 2Gi \
-    --task-timeout 30m \
-    --set-env-vars="JOB_TYPE=download" \
-    --quiet
+if gcloud run jobs describe ${DOWNLOAD_JOB} --region ${REGION} &>/dev/null 2>&1; then
+    gcloud run jobs update ${DOWNLOAD_JOB} \
+        --image ${IMAGE_NAME} \
+        --region ${REGION} \
+        --memory 2Gi \
+        --task-timeout 30m \
+        --set-env-vars="JOB_TYPE=download" \
+        --quiet
+else
+    gcloud run jobs create ${DOWNLOAD_JOB} \
+        --image ${IMAGE_NAME} \
+        --region ${REGION} \
+        --memory 2Gi \
+        --cpu 1 \
+        --task-timeout 30m \
+        --max-retries 1 \
+        --command "python,-u,src/scheduler.py" \
+        --set-env-vars="JOB_TYPE=download" \
+        --quiet
+fi
 
 echo "✓ Download job ready"
 
 # Weekly finetune job
-gcloud run jobs create ${FINETUNE_JOB} \
-    --image ${IMAGE_NAME} \
-    --region ${REGION} \
-    --memory 4Gi \
-    --cpu 2 \
-    --task-timeout 60m \
-    --max-retries 1 \
-    --command "python" \
-    --args "-u,src/finetune_geo.py,--data,/app/data/downloads/incremental/finetune_training.pkl" \
-    --set-env-vars="JOB_TYPE=finetune" \
-    --quiet 2>/dev/null || \
-gcloud run jobs update ${FINETUNE_JOB} \
-    --image ${IMAGE_NAME} \
-    --region ${REGION} \
-    --memory 4Gi \
-    --task-timeout 60m \
-    --set-env-vars="JOB_TYPE=finetune" \
-    --quiet
+if gcloud run jobs describe ${FINETUNE_JOB} --region ${REGION} &>/dev/null 2>&1; then
+    gcloud run jobs update ${FINETUNE_JOB} \
+        --image ${IMAGE_NAME} \
+        --region ${REGION} \
+        --memory 4Gi \
+        --task-timeout 60m \
+        --set-env-vars="JOB_TYPE=finetune" \
+        --quiet
+else
+    gcloud run jobs create ${FINETUNE_JOB} \
+        --image ${IMAGE_NAME} \
+        --region ${REGION} \
+        --memory 4Gi \
+        --cpu 2 \
+        --task-timeout 60m \
+        --max-retries 1 \
+        --command "python,-u,src/scheduler.py" \
+        --set-env-vars="JOB_TYPE=finetune" \
+        --quiet
+fi
 
 echo "✓ Finetune job ready"
 echo ""
